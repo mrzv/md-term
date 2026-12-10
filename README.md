@@ -124,6 +124,8 @@ Set `[markup] enabled = false` to disable markup colors while preserving bold, i
 - Search, outline, and heading-fragment navigation jump to text-block coordinates; matches are not highlighted.
 - Zoom changes raster resolution, not document layout. Keyboard zoom and fit-width share the 36–576 PPI range (up to 600%).
 - Local images are copied into a private rendering directory. Relative paths use the source file's directory, or the working directory for stdin. Remote/data images are not fetched and become descriptive text.
+- Markdown image syntax and standalone HTML `<img>` tags are supported, including an image alone inside `<p align="center">`. HTML images use `src`, `alt`, and a positive integer `width` in pixels; other image attributes are ignored.
+- SVG images can use installed fonts and embedded raster images. External image references inside an SVG are not loaded.
 - Local Markdown links (including heading fragments) open in new tabs. Heading fragments within the current document stay in that tab. HTTP(S)/mailto links use the system opener only when clicked or explicitly selected from the link list. Other schemes and non-Markdown file links are rejected.
 - Source metadata, raw HTML, and styling attributes are not used as executable layout instructions. Code-fence language tags reach the highlighter only as quoted text; other code attributes are discarded. Raw Typst/TeX blocks are displayed as inert code. Unsupported math follows Pandoc's conversion behavior.
 - Private rendering files are removed after layout; the cached vector document stays in memory. A stdin snapshot is removed when its tab closes and pending rendering releases it. Exported PNGs are retained.

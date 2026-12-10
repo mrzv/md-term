@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use html5gum::{HtmlString, StartTag, Token, Tokenizer};
 use resvg::{tiny_skia, usvg};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{Color, Markup};
@@ -177,8 +178,8 @@ impl Document {
 }
 
 // No document-supplied template, filter, defaults, or metadata reaches either writer.
-// Raw attributes are accepted by the reader only so they can be displayed as inert code.
-const READER: &str = "gfm+attributes+definition_lists+raw_attribute+tex_math_dollars-raw_html";
+// Only the HTML image subset is normalized; all remaining raw nodes are inert.
+const READER: &str = "gfm+attributes+definition_lists+raw_attribute+tex_math_dollars+raw_html";
 
 const PREAMBLE: &str = r##"
 #set page(width: 600pt, height: auto, margin: 24pt, fill: md-background)
@@ -257,7 +258,7 @@ pub fn render(source: Arc<Source>, options: RenderOptions) -> Result<Document> {
         images: HashMap::new(),
         links: Vec::new(),
     };
-    sanitizer.walk(blocks)?;
+    sanitizer.sanitize(blocks)?;
     let mut links = sanitizer.links;
     if blocks.as_array().is_some_and(Vec::is_empty) {
         *blocks = json!([raw_block("#box(width: 0pt, height: 0pt)")]);
@@ -310,11 +311,7 @@ pub fn render(source: Arc<Source>, options: RenderOptions) -> Result<Document> {
         "laying out document with Typst",
     )?;
     // Typst's SVG coordinates and navigation metadata are both in points.
-    let svg_options = usvg::Options {
-        dpi: 72.0,
-        resources_dir: Some(work.path().to_owned()),
-        ..usvg::Options::default()
-    };
+    let svg_options = document_svg_options();
     let svg_source = fs::read_to_string(&svg_path).context("cannot read generated document SVG")?;
     let svg = usvg::roxmltree::Document::parse(&svg_source)
         .context("cannot parse generated document SVG")?;
@@ -338,6 +335,71 @@ pub fn render(source: Arc<Source>, options: RenderOptions) -> Result<Document> {
         links,
         tree,
     })
+}
+
+fn document_svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        dpi: 72.0,
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(|mime, data, options| {
+                // Typst embeds SVG assets as data URLs. usvg's default loader
+                // drops their nested images; allow raster data but not file paths
+                // or recursive SVG documents.
+                if mime == "image/svg+xml" {
+                    usvg::Tree::from_data(&data, &svg_asset_options())
+                        .ok()
+                        .map(usvg::ImageKind::SVG)
+                } else {
+                    svg_raster_data(mime, data, options)
+                }
+            }),
+        },
+        ..usvg::Options::default()
+    }
+}
+
+fn svg_asset_options() -> usvg::Options<'static> {
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(svg_raster_data),
+        },
+        ..usvg::Options::default()
+    }
+}
+
+fn svg_raster_data(mime: &str, data: Arc<Vec<u8>>, _: &usvg::Options) -> Option<usvg::ImageKind> {
+    match mime {
+        "image/jpg" | "image/jpeg" => Some(usvg::ImageKind::JPEG(data)),
+        "image/png" => Some(usvg::ImageKind::PNG(data)),
+        "image/gif" => Some(usvg::ImageKind::GIF(data)),
+        "image/webp" => Some(usvg::ImageKind::WEBP(data)),
+        _ => None,
+    }
+}
+
+fn stage_svg(data: &[u8], destination: &Path) -> Result<()> {
+    static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        Arc::new(fonts)
+    });
+    let options = usvg::Options {
+        fontdb: Arc::clone(&FONTS),
+        ..svg_asset_options()
+    };
+    // Serialize the resolved tree before Typst can load any linked images.
+    // Embedded raster data survives, and text is written as font outlines.
+    let tree = usvg::Tree::from_data(data, &options)?;
+    fs::write(
+        destination,
+        tree.to_string(&usvg::WriteOptions {
+            indent: usvg::Indent::None,
+            ..usvg::WriteOptions::default()
+        }),
+    )?;
+    Ok(())
 }
 
 /// Export never truncates an existing file, including a dangling symlink.
@@ -428,6 +490,11 @@ struct Sanitizer<'a> {
 }
 
 impl Sanitizer<'_> {
+    fn sanitize(&mut self, blocks: &mut Value) -> Result<()> {
+        normalize_html_images(blocks, &mut Vec::new());
+        self.walk(blocks)
+    }
+
     fn walk(&mut self, node: &mut Value) -> Result<()> {
         // Strip every attribute class/key-value pair, including table-cell attributes.
         // The Typst writer interprets typst:* values as executable expressions.
@@ -446,12 +513,16 @@ impl Sanitizer<'_> {
             return Ok(());
         };
         if kind == "RawInline" || kind == "RawBlock" {
-            let text = node["c"][1].as_str().unwrap_or_default().to_owned();
-            *node = if kind == "RawInline" {
-                json!({"t": "Code", "c": [["", [], []], text]})
-            } else {
-                json!({"t": "CodeBlock", "c": [["", [], []], text]})
-            };
+            let block = kind == "RawBlock";
+            let text = node["c"][1].as_str().unwrap_or_default();
+            *node = json!({
+                "t": if block { "CodeBlock" } else { "Code" },
+                "c": [["", [], []], text],
+            });
+        }
+        let centered = node["t"] == "CenteredImage";
+        if centered {
+            node["t"] = json!("Para");
         }
         let kind = node["t"].as_str().unwrap_or_default().to_owned();
         if kind == "CodeBlock" {
@@ -502,11 +573,15 @@ impl Sanitizer<'_> {
         } else {
             None
         };
-        if let Some(content) = node.get_mut("c") {
+        // HtmlImage attributes were generated by the normalizer, not the reader.
+        if kind != "HtmlImage"
+            && let Some(content) = node.get_mut("c")
+        {
             self.walk(content)?;
         }
         match kind.as_str() {
-            "Image" => {
+            "Image" | "HtmlImage" => {
+                node["t"] = json!("Image");
                 let url = node["c"][2][0].as_str().unwrap_or_default().to_owned();
                 match self.stage_image(&url)? {
                     Some(resource) => node["c"][2][0] = json!(resource),
@@ -540,6 +615,11 @@ impl Sanitizer<'_> {
                 } else {
                     &mut node["c"]
                 };
+                if centered {
+                    let inlines = inlines.as_array_mut().unwrap();
+                    inlines.insert(0, raw_inline("#align(center)["));
+                    inlines.push(raw_inline("]"));
+                }
                 if !text.trim().is_empty() {
                     if let Some(inlines) = inlines.as_array_mut() {
                         inlines.insert(0, raw_inline(&marker(&text, level, None, id.as_deref())));
@@ -596,11 +676,207 @@ impl Sanitizer<'_> {
             .filter(char::is_ascii_alphanumeric)
             .collect();
         let staged = format!("resource-{}.{}", self.images.len(), extension);
-        fs::copy(&path, self.work.join(&staged))
-            .with_context(|| format!("cannot stage local image {}", path.display()))?;
+        let destination = self.work.join(&staged);
+        (|| -> Result<()> {
+            // Typst matches known extensions case-sensitively, then sniffs unknown ones.
+            if matches!(
+                extension.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf"
+            ) {
+                fs::copy(&path, &destination)?;
+            } else {
+                let data = fs::read(&path)?;
+                if matches!(extension.as_str(), "svg" | "svgz")
+                    || data.starts_with(b"\x1f\x8b")
+                    || data[..data.len().min(2048)]
+                        .windows(SVG_NAMESPACE.len())
+                        .any(|bytes| bytes == SVG_NAMESPACE)
+                {
+                    stage_svg(&data, &destination)?;
+                } else {
+                    fs::write(&destination, data)?;
+                }
+            }
+            Ok(())
+        })()
+        .with_context(|| format!("cannot stage local image {}", path.display()))?;
         self.images.insert(path, staged.clone());
         Ok(Some(staged))
     }
+}
+
+const SVG_NAMESPACE: &[u8] = b"http://www.w3.org/2000/svg";
+
+struct OpenHtmlTag {
+    name: HtmlString,
+    foreign: bool,
+}
+
+fn normalize_html_images(node: &mut Value, open: &mut Vec<OpenHtmlTag>) {
+    if let Some(items) = node.as_array_mut() {
+        for item in items {
+            normalize_html_images(item, open);
+        }
+        return;
+    }
+    match node.get("t").and_then(Value::as_str) {
+        Some("RawBlock") if node["c"][0] == "html" => {
+            let html = node["c"][1].as_str().unwrap_or_default();
+            if open.is_empty()
+                && let Some((tag, centered)) = html_block_image(html)
+                && let Some(image) = html_image(&tag)
+            {
+                *node = json!({"t": if centered { "CenteredImage" } else { "Para" }, "c": [image]});
+            } else {
+                track_html_tags(html_tokens(html), open);
+            }
+        }
+        Some("RawInline") if node["c"][0] == "html" => {
+            if let Some(image) = html_inline_image(node["c"][1].as_str().unwrap_or_default(), open)
+            {
+                *node = image;
+            }
+        }
+        _ => {
+            if let Some(content) = node.get_mut("c") {
+                normalize_html_images(content, open);
+            }
+        }
+    }
+}
+
+fn html_inline_image(html: &str, open: &mut Vec<OpenHtmlTag>) -> Option<Value> {
+    let mut tokens = html_tokens(html).peekable();
+    let first = tokens.next()?;
+    if let Token::StartTag(tag) = &first
+        && tag.name == b"img"
+        && open.is_empty()
+        && tokens.peek().is_none()
+    {
+        return html_image(tag);
+    }
+    track_html_tags(std::iter::once(first).chain(tokens), open);
+    None
+}
+
+fn track_html_tags(tokens: impl Iterator<Item = Token<()>>, open: &mut Vec<OpenHtmlTag>) {
+    // GFM splits HTML across inline and block nodes. Preserve context across both.
+    for token in tokens {
+        // GFM can emit apparent tags inside raw text as separate inline nodes.
+        let parent = open.last();
+        if let Some(parent) = parent
+            && !parent.foreign
+            && matches!(
+                parent.name.as_ref(),
+                b"textarea"
+                    | b"title"
+                    | b"script"
+                    | b"style"
+                    | b"xmp"
+                    | b"iframe"
+                    | b"noembed"
+                    | b"noframes"
+                    | b"noscript"
+                    | b"plaintext"
+            )
+        {
+            if parent.name != b"plaintext"
+                && matches!(token, Token::EndTag(tag) if tag.name == parent.name)
+            {
+                open.pop();
+            }
+            continue;
+        }
+        match token {
+            Token::StartTag(tag)
+                if !matches!(
+                    tag.name.as_ref(),
+                    b"area"
+                        | b"base"
+                        | b"br"
+                        | b"col"
+                        | b"embed"
+                        | b"hr"
+                        | b"img"
+                        | b"input"
+                        | b"link"
+                        | b"meta"
+                        | b"param"
+                        | b"source"
+                        | b"track"
+                        | b"wbr"
+                ) =>
+            {
+                let foreign = matches!(tag.name.as_ref(), b"svg" | b"math")
+                    || parent.is_some_and(|tag| tag.foreign);
+                // HTML ignores the self-closing slash on non-void HTML elements.
+                if !tag.self_closing || !foreign {
+                    open.push(OpenHtmlTag {
+                        name: tag.name,
+                        foreign,
+                    });
+                }
+            }
+            Token::EndTag(tag) => {
+                if let Some(index) = open.iter().rposition(|open| open.name == tag.name) {
+                    open.truncate(index);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn html_image(tag: &StartTag<()>) -> Option<Value> {
+    let attr = |name: &[u8]| std::str::from_utf8(&tag.attributes.get(name)?.value).ok();
+    let src = attr(b"src")?.trim_ascii();
+    if src.is_empty() {
+        return None;
+    }
+    let alt = attr(b"alt").unwrap_or_default();
+    let width = attr(b"width")
+        .and_then(|s| s.trim_ascii().parse::<u32>().ok())
+        .filter(|&width| width > 0);
+    // Older Pandoc Typst writers emit lengths verbatim; Typst has no px unit.
+    let dimensions = width.map_or_else(
+        || json!([]),
+        |width| json!([["width", format!("{}pt", f64::from(width) * 0.75)]]),
+    );
+    Some(
+        json!({"t": "HtmlImage", "c": [["", [], dimensions], [{"t": "Str", "c": alt}], [src, ""]]}),
+    )
+}
+
+fn html_tokens(html: &str) -> impl Iterator<Item = Token<()>> + '_ {
+    Tokenizer::new(html)
+        .flatten()
+        .filter(|token| !matches!(token, Token::String(text) if text.value.trim_ascii().is_empty()))
+}
+
+fn html_block_image(html: &str) -> Option<(StartTag<()>, bool)> {
+    let mut tokens = html_tokens(html);
+    let Token::StartTag(first) = tokens.next()? else {
+        return None;
+    };
+    let (image, centered) = if first.name == b"p" && !first.self_closing {
+        let Token::StartTag(image) = tokens.next()? else {
+            return None;
+        };
+        let Token::EndTag(end) = tokens.next()? else {
+            return None;
+        };
+        if end.name != b"p" {
+            return None;
+        }
+        let centered = first
+            .attributes
+            .get(b"align".as_slice())
+            .is_some_and(|align| align.value.trim_ascii().eq_ignore_ascii_case(b"center"));
+        (image, centered)
+    } else {
+        (first, false)
+    };
+    (image.name == b"img" && tokens.next().is_none()).then_some((image, centered))
 }
 
 fn is_attribute(array: &[Value]) -> bool {
@@ -670,7 +946,7 @@ fn plain_text(node: &Value) -> String {
                 out.push_str(content[1].as_str().unwrap_or_default());
             }
             "Header" => append(&content[2], out),
-            "Link" | "Image" | "Span" | "Cite" | "Quoted" => append(&content[1], out),
+            "Link" | "Image" | "HtmlImage" | "Span" | "Cite" | "Quoted" => append(&content[1], out),
             _ if node.is_object() => append(content, out),
             _ => {}
         }
@@ -936,6 +1212,52 @@ mod tests {
     }
 
     #[test]
+    fn svg_assets_render_embedded_raster_images_but_not_file_references() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixel.png");
+        let mut pixel = tiny_skia::Pixmap::new(1, 1).unwrap();
+        pixel.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let png = pixel.encode_png().unwrap();
+        fs::write(&path, &png).unwrap();
+        let embedded = STANDARD.encode(png);
+        let source = dir.path().join("source.svg");
+        fs::write(
+            &source,
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><image width="1" height="1" href="data:image/png;base64,{embedded}"/><image x="1" width="1" height="1" href="pixel.png"/></svg>"#
+            ),
+        )
+        .unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let staged = Sanitizer {
+            base: dir.path(),
+            work: work.path(),
+            images: HashMap::new(),
+            links: Vec::new(),
+        }
+        .stage_image("source.svg")
+        .unwrap()
+        .unwrap();
+        let staged = fs::read_to_string(work.path().join(staged)).unwrap();
+        assert!(!staged.contains("pixel.png"), "{staged}");
+        let asset = STANDARD.encode(staged);
+        let document = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><image width="2" height="1" href="data:image/svg+xml;base64,{asset}"/></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&document, &document_svg_options()).unwrap();
+        let mut output = tiny_skia::Pixmap::new(2, 1).unwrap();
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::identity(),
+            &mut output.as_mut(),
+        );
+        assert_eq!(output.pixel(0, 0).unwrap().red(), 255);
+        assert_eq!(output.pixel(1, 0).unwrap().alpha(), 0);
+    }
+
+    #[test]
     fn distant_clipped_regions_keep_document_pixel_coordinates() {
         let mut svg = String::from(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="144pt" height="150144pt" viewBox="0 0 144 150144"><defs><clipPath id="page"><rect width="144" height="150144"/></clipPath><clipPath id="tile"><rect width="72" height="72"/></clipPath></defs><g clip-path="url(#page)"><rect width="144" height="150144" fill="white"/>"##,
@@ -1007,6 +1329,115 @@ mod tests {
         sanitizer.walk(&mut ast).unwrap();
         assert_eq!(ast[0]["c"][1], json!(["anchor", [], []]));
         assert_eq!(ast[1]["c"][0], json!(["", [], []]));
+    }
+
+    #[test]
+    fn html_images_use_local_staging_and_leave_other_html_inert() {
+        let base = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        fs::write(base.path().join("logo & icon.png"), b"image asset").unwrap();
+        let mut sanitizer = Sanitizer {
+            base: base.path(),
+            work: work.path(),
+            images: HashMap::new(),
+            links: Vec::new(),
+        };
+        let remote = r#"<img src="https&#58;//example.com/logo.svg" alt="Remote &amp; icon">"#;
+        let mut ast = json!([
+            {"t":"RawBlock", "c":["html", "<p align='CENTER'>\n <IMG src='logo &amp; icon.png' width=180 onerror='ignored'>\n</p>\n"]},
+            {"t":"Para", "c":[{"t":"RawInline", "c":["html", "<img src='logo &amp; icon.png' alt='Logo' width='#panic()' />"]}]},
+            {"t":"RawBlock", "c":["html", remote]},
+            {"t":"RawBlock", "c":["html", "<p><img src=missing.svg>Caption</p>"]},
+            {"t":"RawBlock", "c":["typst", "<img src=missing.svg>"]},
+            {"t":"RawInline", "c":["html", "<img alt='No source'>"]}
+        ]);
+        sanitizer.sanitize(&mut ast).unwrap();
+        let block = &ast[0]["c"];
+        assert_eq!(block[0], raw_inline("#align(center)["));
+        assert_eq!(block[2], raw_inline("]"));
+        let image = &block[1]["c"];
+        assert_eq!(image[0], json!(["", [], [["width", "135pt"]]]));
+        let staged = image[2][0].as_str().unwrap();
+        assert_eq!(fs::read(work.path().join(staged)).unwrap(), b"image asset");
+        assert_eq!(ast[1]["c"][1]["c"][2][0], staged);
+        assert_eq!(ast[1]["c"][1]["c"][0], json!(["", [], []]));
+        assert_eq!(
+            ast[2]["c"][1]["c"],
+            "[image: Remote & icon (https://example.com/logo.svg)]"
+        );
+        assert_eq!(
+            ast[3]["c"][1],
+            r#"#md-code("<p><img src=missing.svg>Caption</p>", none)"#
+        );
+        assert_eq!(ast[4]["c"][1], r#"#md-code("<img src=missing.svg>", none)"#);
+        assert_eq!(ast[5]["c"][1], "<img alt='No source'>");
+    }
+
+    #[test]
+    #[ignore = "requires Pandoc and Typst on PATH"]
+    fn html_images_render_from_markdown_and_use_alt_text_for_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("asset.PNG"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/><image width="50" height="50" href="missing.png"/></svg>"#,
+        )
+        .unwrap();
+        let source = dir.path().join("README.md");
+        fs::write(
+            &source,
+            r#"<p align="center">
+  <img src="asset.PNG" alt="Centered image" width="180">
+</p>
+
+Before <svg/> and <math/>. Also <svg><title/></svg>.
+
+Before <span><textarea></span><img src="missing.png"></textarea></span>.
+
+Before <textarea/>
+
+<img src="missing.png">
+
+</textarea>
+
+After that, the textarea is closed.
+
+See [<img src="asset.PNG" alt="A &amp; B" width="40">](guide.md).
+"#,
+        )
+        .unwrap();
+        let document = render(
+            Arc::new(Source::file(&source).unwrap()),
+            RenderOptions {
+                dark: false,
+                ppi: 72,
+                markup: Arc::new(Markup::default()),
+            },
+        )
+        .unwrap();
+        assert!(
+            document
+                .entries
+                .iter()
+                .any(|entry| entry.text == "See A & B.")
+        );
+        assert!(
+            document.entries.iter().any(|entry| {
+                entry.text == "A & B" && entry.target.as_deref() == Some("guide.md")
+            })
+        );
+        let (width, height) = document.dimensions(72);
+        let output = document.rasterize(72, 0, 0, width, height).unwrap().pixels;
+        let first_red_row = (0..height)
+            .find_map(|y| {
+                let mut red = (0..width).filter(|&x| {
+                    let pixel = output.pixel(x, y).unwrap();
+                    pixel.red() == 255 && pixel.green() == 0
+                });
+                red.next().map(|first| (first, 1 + red.count()))
+            })
+            .unwrap();
+        assert!((232..=233).contains(&first_red_row.0));
+        assert!((134..=136).contains(&first_red_row.1));
     }
 
     #[test]
